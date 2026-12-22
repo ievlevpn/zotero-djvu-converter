@@ -184,6 +184,9 @@ Make sure the required language pack is installed:
 
 ## Changelog
 
+### v1.11.2
+- Fix unclickable dropdown menus (Page images & Compression level) in Zotero 11 by replacing native chrome `<select>` controls with a custom menu
+
 ### v1.11.1
 - Compatibility: verified against Zotero 11 and raised the maximum supported version to 11.*
 

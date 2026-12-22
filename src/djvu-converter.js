@@ -199,21 +199,134 @@ class ZoteroDJVUConverter {
     return container;
   }
 
-  // Create select dropdown
+  // Create dropdown control (custom HTML menu — avoids Gecko's unclickable native
+  // <select> popup inside Zotero chrome XUL windows on Zotero 11 / macOS).
   createSelect(doc, options = [], defaultValue, disabled = false) {
-    const select = doc.createElement("select");
-    select.disabled = disabled;
-    select.style.cssText = ZoteroDJVUConverter.STYLES.SELECT + (disabled ? " opacity: 0.5;" : "");
+    const wrap = doc.createElement("div");
+    wrap.style.cssText = "position: relative; width: 100%;";
 
-    for (const opt of options) {
-      const option = doc.createElement("option");
-      option.value = opt.value;
-      option.textContent = opt.label;
-      if (opt.value === defaultValue) option.selected = true;
-      select.appendChild(option);
-    }
+    let currentValue = defaultValue !== undefined
+      ? String(defaultValue)
+      : (options[0] ? String(options[0].value) : "");
+    let isDisabled = !!disabled;
 
-    return select;
+    const btn = doc.createElement("button");
+    btn.type = "button";
+    btn.disabled = isDisabled;
+    btn.style.cssText = ZoteroDJVUConverter.STYLES.SELECT
+      + " display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left;"
+      + (isDisabled ? " opacity: 0.5; cursor: default;" : " cursor: pointer;");
+
+    const labelSpan = doc.createElement("span");
+    labelSpan.style.cssText = "overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1;";
+    const arrowSpan = doc.createElement("span");
+    arrowSpan.textContent = "▾";
+    arrowSpan.style.cssText = "opacity: 0.65; flex: 0 0 auto;";
+    btn.appendChild(labelSpan);
+    btn.appendChild(arrowSpan);
+
+    const menu = doc.createElement("div");
+    menu.style.cssText = `
+      display: none;
+      position: absolute;
+      top: calc(100% + 2px);
+      left: 0;
+      right: 0;
+      z-index: 10002;
+      background: white;
+      color: #333;
+      border: 1px solid #ccc;
+      border-radius: 5px;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+      padding: 3px;
+      max-height: 220px;
+      overflow-y: auto;
+    `;
+
+    const closeMenu = () => { menu.style.display = "none"; };
+    const onDocClick = (ev) => {
+      if (!wrap.isConnected) {
+        doc.removeEventListener("click", onDocClick, true);
+        return;
+      }
+      if (!wrap.contains(ev.target)) closeMenu();
+    };
+    doc.addEventListener("click", onDocClick, true);
+
+    const renderOptions = () => {
+      const active = options.find((o) => String(o.value) === currentValue) || options[0];
+      if (active) currentValue = String(active.value);
+      labelSpan.textContent = active ? active.label : "";
+      menu.replaceChildren();
+      for (const opt of options) {
+        const val = String(opt.value);
+        const isSel = val === currentValue;
+        const item = doc.createElement("button");
+        item.type = "button";
+        item.textContent = (isSel ? "✓ " : "   ") + opt.label;
+        item.style.cssText = `
+          display: block;
+          width: 100%;
+          text-align: left;
+          border: none;
+          border-radius: 4px;
+          padding: 6px 8px;
+          font-size: 13px;
+          cursor: pointer;
+          color: #333;
+          background: ${isSel ? "rgba(59, 130, 246, 0.14)" : "transparent"};
+          font-weight: ${isSel ? "600" : "400"};
+        `;
+        item.addEventListener("mouseenter", () => {
+          if (val !== currentValue) item.style.background = "rgba(0, 0, 0, 0.06)";
+        });
+        item.addEventListener("mouseleave", () => {
+          item.style.background = val === currentValue ? "rgba(59, 130, 246, 0.14)" : "transparent";
+        });
+        item.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const changed = currentValue !== val;
+          currentValue = val;
+          closeMenu();
+          renderOptions();
+          if (changed) {
+            wrap.dispatchEvent(new doc.defaultView.Event("change", { bubbles: true }));
+          }
+        });
+        menu.appendChild(item);
+      }
+    };
+    renderOptions();
+
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (isDisabled) return;
+      menu.style.display = menu.style.display === "none" ? "block" : "none";
+    });
+
+    Object.defineProperty(wrap, "value", {
+      get() { return currentValue; },
+      set(v) {
+        currentValue = String(v ?? "");
+        renderOptions();
+      },
+      configurable: true,
+    });
+    Object.defineProperty(wrap, "disabled", {
+      get() { return isDisabled; },
+      set(v) {
+        isDisabled = !!v;
+        btn.disabled = isDisabled;
+        btn.style.opacity = isDisabled ? "0.5" : "";
+        btn.style.cursor = isDisabled ? "default" : "pointer";
+        if (isDisabled) closeMenu();
+      },
+      configurable: true,
+    });
+
+    wrap.appendChild(btn);
+    wrap.appendChild(menu);
+    return wrap;
   }
 
   // Create checkbox with label
