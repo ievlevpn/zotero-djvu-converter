@@ -184,6 +184,11 @@ Make sure the required language pack is installed:
 
 ## Changelog
 
+### v1.11.3
+- Harden against Zotero freezes and orphaned processes: run background tools in dedicated process groups so Cancel/shutdown terminates entire worker trees (`ocrmypdf`/`tesseract`/`ddjvu`/`gs`)
+- Replace re-entrant `setInterval` full-log reads with tracked non-overlapping polling and incremental log-tail reading; add timeouts and cancellation to helper commands (`ddjvu`, `gs`, `qpdf`, `pdftotext`)
+- Cap right-click selection scans, filter Zotero sync/feed notifications, clean up overlapping dialog keydown listeners, switch remaining `nsIFile` stats to async `IOUtils`, and fix quadratic error-log regex
+
 ### v1.11.2
 - Fix unclickable dropdown menus (Page images & Compression level) in Zotero 11 by replacing native chrome `<select>` controls with a custom menu
 

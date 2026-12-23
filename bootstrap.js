@@ -36,7 +36,7 @@ async function startup({ id, version, resourceURI, rootURI }) {
   }
 }
 
-function shutdown({ id, version, resourceURI, rootURI }, reason) {
+async function shutdown({ id, version, resourceURI, rootURI }, reason) {
   log("Shutting down DJVU Converter");
 
   try {
@@ -50,8 +50,9 @@ function shutdown({ id, version, resourceURI, rootURI }, reason) {
           log(`Error unloading window: ${e.message}`);
         }
       }
-      DJVUConverter.shutdown();
+      const converter = DJVUConverter;
       DJVUConverter = null;
+      await converter.shutdown();
     }
   } catch (e) {
     log(`Shutdown error: ${e.message}`);

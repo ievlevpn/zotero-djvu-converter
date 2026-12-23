@@ -546,11 +546,17 @@ class ZoteroDJVUConverter {
     this.notifierID = null;
     this.ddjvuPath = null;
     this.ocrmypdfPath = null;
-    this._menuPopupHandler = null;
+    this._menuPopupHandlers = new WeakMap();
     this._isProcessing = false; // Prevent concurrent conversions
+    this._isShuttingDown = false;
     this._processingItemIds = new Set(); // Track items being processed to prevent duplicate notifier calls
     this._searchPaths = null; // Cached search paths
     this._activeProcesses = new Map(); // Track active background processes: pidFile -> processPattern
+    this._activeSubprocesses = new Set(); // Track active Subprocess instances from execWithTimeout
+    this._activeTimers = new Set(); // Track all setTimeout IDs for clean shutdown
+    this._activePollAborts = new Set(); // Abort callbacks for active polling loops
+    this._activeProgress = null; // Currently displayed progress controller
+    this._closeActiveDialog = null; // Teardown callback for currently open modal options dialog
 
     // Operation queue system
     this._operationQueue = []; // Pending operations: {type, items, options, resolve, reject}
@@ -560,6 +566,227 @@ class ZoteroDJVUConverter {
     // Auto-convert debounce system - collect files over a time window
     this._pendingAutoConvertItems = []; // DJVU items waiting to be processed
     this._autoConvertTimer = null; // Debounce timer
+  }
+
+  // Tracked timeout helpers so shutdown() never leaks pending timers
+  _setTrackedTimeout(fn, delay) {
+    const id = setTimeout(() => {
+      this._activeTimers.delete(id);
+      fn();
+    }, delay);
+    this._activeTimers.add(id);
+    return id;
+  }
+
+  _clearTrackedTimeout(id) {
+    if (id != null) {
+      clearTimeout(id);
+      this._activeTimers.delete(id);
+    }
+  }
+
+  // Close and clean up any currently open modal options dialog
+  closeActiveDialog() {
+    if (this._closeActiveDialog) {
+      const close = this._closeActiveDialog;
+      this._closeActiveDialog = null;
+      try {
+        close();
+      } catch (e) {
+        this.log(`Error closing active dialog: ${e.message}`);
+      }
+    }
+  }
+
+  // Lazily load Mozilla Subprocess module for cancellable/timeout-bounded exec
+  _getSubprocess() {
+    if (this._Subprocess !== undefined) return this._Subprocess;
+    let sp = null;
+    try {
+      sp = ChromeUtils.importESModule("resource://gre/modules/Subprocess.sys.mjs").Subprocess;
+    } catch (e) {
+      try {
+        sp = ChromeUtils.import("resource://gre/modules/Subprocess.jsm").Subprocess;
+      } catch (e2) {
+        sp = null;
+      }
+    }
+    this._Subprocess = sp;
+    return sp;
+  }
+
+  // Run a short helper command with a timeout and cancellation support so it can
+  // never wedge _currentOperation. Uses Mozilla Subprocess when available and
+  // falls back to Zotero.Utilities.Internal.exec with a timeout race otherwise.
+  async execWithTimeout(executable, args, { timeoutMs = 30000, progress = null, allowDuringShutdown = false } = {}) {
+    if (progress?.cancelled || (!allowDuringShutdown && this._isShuttingDown)) {
+      throw new Error("Cancelled by user");
+    }
+
+    const Subprocess = this._getSubprocess();
+    if (Subprocess) {
+      let command = executable;
+      const isAbsolute = command.startsWith("/") || /^[A-Za-z]:[\\/]/.test(command);
+      if (!isAbsolute) {
+        try {
+          command = await Subprocess.pathSearch(command);
+        } catch (e) {
+          if (this.isWindows() && command.toLowerCase() === "cmd.exe") {
+            command = Services.env.get("COMSPEC") || "C:\\Windows\\System32\\cmd.exe";
+          } else {
+            throw e;
+          }
+        }
+      }
+
+      const proc = await Subprocess.call({
+        command,
+        arguments: args,
+        stdout: "ignore",
+        stderr: "ignore"
+      });
+      this._activeSubprocesses.add(proc);
+
+      let timeoutId = null;
+      let cancelCheckId = null;
+      let settled = false;
+
+      return new Promise((resolve, reject) => {
+        const cleanup = () => {
+          settled = true;
+          this._clearTrackedTimeout(timeoutId);
+          this._clearTrackedTimeout(cancelCheckId);
+          timeoutId = null;
+          cancelCheckId = null;
+          this._activePollAborts.delete(abortOnShutdown);
+          this._activeSubprocesses.delete(proc);
+        };
+
+        const killAndReject = (err) => {
+          if (settled) return;
+          cleanup();
+          try { proc.kill(1000); } catch (e) {}
+          reject(err);
+        };
+
+        const abortOnShutdown = () => killAndReject(new Error("Cancelled by user"));
+        if (!allowDuringShutdown) this._activePollAborts.add(abortOnShutdown);
+
+        if (timeoutMs > 0) {
+          timeoutId = this._setTrackedTimeout(() => {
+            killAndReject(new Error(`Command timed out after ${Math.round(timeoutMs / 1000)}s`));
+          }, timeoutMs);
+        }
+
+        if (progress) {
+          const checkCancel = () => {
+            if (settled) return;
+            if (progress.cancelled || (!allowDuringShutdown && this._isShuttingDown)) {
+              killAndReject(new Error("Cancelled by user"));
+              return;
+            }
+            cancelCheckId = this._setTrackedTimeout(checkCancel, 250);
+          };
+          cancelCheckId = this._setTrackedTimeout(checkCancel, 250);
+        }
+
+        proc.wait().then(
+          (result) => {
+            if (settled) return;
+            cleanup();
+            resolve(result);
+          },
+          (err) => {
+            if (settled) return;
+            cleanup();
+            reject(err);
+          }
+        );
+      });
+    }
+
+    // Fallback: Zotero.Utilities.Internal.exec raced with timeout and cancellation
+    let timeoutId = null;
+    let cancelCheckId = null;
+    let settled = false;
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        settled = true;
+        this._clearTrackedTimeout(timeoutId);
+        this._clearTrackedTimeout(cancelCheckId);
+        this._activePollAborts.delete(abortOnShutdown);
+      };
+      const abortOnShutdown = () => {
+        if (settled) return;
+        cleanup();
+        reject(new Error("Cancelled by user"));
+      };
+      if (!allowDuringShutdown) this._activePollAborts.add(abortOnShutdown);
+
+      if (timeoutMs > 0) {
+        timeoutId = this._setTrackedTimeout(() => {
+          if (settled) return;
+          cleanup();
+          reject(new Error(`Command timed out after ${Math.round(timeoutMs / 1000)}s`));
+        }, timeoutMs);
+      }
+      if (progress) {
+        const checkCancel = () => {
+          if (settled) return;
+          if (progress.cancelled || this._isShuttingDown) {
+            cleanup();
+            reject(new Error("Cancelled by user"));
+            return;
+          }
+          cancelCheckId = this._setTrackedTimeout(checkCancel, 250);
+        };
+        cancelCheckId = this._setTrackedTimeout(checkCancel, 250);
+      }
+
+      Zotero.Utilities.Internal.exec(executable, args).then(
+        (res) => { if (!settled) { cleanup(); resolve(res); } },
+        (err) => { if (!settled) { cleanup(); reject(err); } }
+      );
+    });
+  }
+
+  // Read only newly appended complete lines from a log file to avoid re-reading
+  // multi-MB logs on every poll tick.
+  async readLogDelta(filePath, state, maxChunkBytes = 262144) {
+    try {
+      const stat = await IOUtils.stat(filePath);
+      if (!stat || stat.size <= state.offset) return "";
+      let readOffset = state.offset;
+      if (stat.size - readOffset > maxChunkBytes) {
+        readOffset = stat.size - maxChunkBytes;
+        state.remainder = "";
+      }
+      const bytes = await IOUtils.read(filePath, { offset: readOffset, maxBytes: stat.size - readOffset });
+      state.offset = stat.size;
+      const text = state.remainder + new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+      const lastNl = text.lastIndexOf("\n");
+      if (lastNl === -1) {
+        state.remainder = text.length > 4096 ? text.slice(-4096) : text;
+        return "";
+      }
+      state.remainder = text.slice(lastNl + 1);
+      return text.slice(0, lastNl + 1);
+    } catch (e) {
+      return "";
+    }
+  }
+
+  // Read only the tail (last maxBytes) of a log file for error diagnostics.
+  async readLogTail(filePath, maxBytes = 65536) {
+    try {
+      const stat = await IOUtils.stat(filePath);
+      if (!stat || stat.size === 0) return "";
+      const offset = Math.max(0, stat.size - maxBytes);
+      const bytes = await IOUtils.read(filePath, { offset, maxBytes: stat.size - offset });
+      return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    } catch (e) {
+      return "";
+    }
   }
 
   // Queue an operation or run immediately if nothing is running
@@ -1202,6 +1429,11 @@ class ZoteroDJVUConverter {
     return (bytes / (1024 * 1024)).toFixed(1) + " MB";
   }
 
+  // Single-quote a string safely for POSIX /bin/sh
+  escapeSingleQuotedShell(str) {
+    return "'" + String(str).replace(/'/g, "'\\''") + "'";
+  }
+
   // Build a background command that creates marker files on success/error
   // Returns the full command string for the current platform
   buildBackgroundCommand(cmd, markerFile, errorFile, pidFile) {
@@ -1214,12 +1446,27 @@ class ZoteroDJVUConverter {
       // && runs next command only if previous succeeds, || runs if it fails
       return `(${cmd}) && (copy nul "${escapedMarker}" >nul 2>&1) || (copy nul "${escapedError}" >nul 2>&1)`;
     } else {
-      // Unix: Use shell with touch and background execution
+      // Unix: Launch in its own session/process group so kill -TERM/-KILL -${pgid}
+      // terminates the entire process tree (ocrmypdf + tesseract workers, ddjvu, gs, qpdf).
       const escapedMarker = this.escapeShellPath(markerFile);
       const escapedError = this.escapeShellPath(errorFile);
       const escapedPid = this.escapeShellPath(pidFile);
-      // The error file records the exit code so failures can be explained
-      return `(${cmd} && touch "${escapedMarker}") || (echo $? > "${escapedError}") & echo $! > "${escapedPid}"`;
+      // The launched session leader writes its own PID (which equals its PGID) to pidFile,
+      // and records the exit code in errorFile on failure.
+      const innerScript = `echo $$ > "${escapedPid}"; (${cmd}) && touch "${escapedMarker}" || echo $? > "${escapedError}"`;
+      const quotedInner = this.escapeSingleQuotedShell(innerScript);
+      return (
+        `if command -v setsid >/dev/null 2>&1; then ` +
+        `setsid /bin/sh -c ${quotedInner} </dev/null >/dev/null 2>&1 & ` +
+        `elif command -v perl >/dev/null 2>&1; then ` +
+        `perl -MPOSIX -e 'POSIX::setsid(); exec(@ARGV)' /bin/sh -c ${quotedInner} </dev/null >/dev/null 2>&1 & ` +
+        `elif command -v python3 >/dev/null 2>&1; then ` +
+        `python3 -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' /bin/sh -c ${quotedInner} </dev/null >/dev/null 2>&1 & ` +
+        `else ` +
+        `(/bin/sh -c ${quotedInner}) </dev/null >/dev/null 2>&1 & ` +
+        `fi; ` +
+        `[ -s "${escapedPid}" ] || echo $! > "${escapedPid}"`
+      );
     }
   }
 
@@ -1266,7 +1513,7 @@ class ZoteroDJVUConverter {
 
     // Python exception at the end of a traceback, e.g. "ocrmypdf.exceptions.EncryptedPdfError: ..."
     for (let i = lines.length - 1; i >= 0; i--) {
-      const m = lines[i].match(/^[\w.]*?(\w+(?:Error|Exception))(?::\s*(.*))?$/);
+      const m = lines[i].match(/^(?:[A-Za-z_]\w*\.)*([A-Za-z_]\w*(?:Error|Exception))(?::\s*(.*))?$/);
       if (m && m[1] !== "ExitCodeException") {
         return m[2] ? `${m[1]}: ${m[2]}` : m[1];
       }
@@ -1328,7 +1575,7 @@ class ZoteroDJVUConverter {
   // Renders thumbnails of all pages in one ddjvu pass per render mode.
   // Returns { colorPages: Set of 1-based page numbers, scanned: pages analyzed }.
   // Pages that could not be analyzed count as colour (the safe choice).
-  async findColorPages(djvuPath, totalPages) {
+  async findColorPages(djvuPath, totalPages, progress = null) {
     const C = ZoteroDJVUConverter;
     const scanDir = PathUtils.join(Zotero.getTempDirectory().path, `djvu_conv_scan_${Date.now()}`);
     const colorPages = new Set();
@@ -1336,15 +1583,23 @@ class ZoteroDJVUConverter {
     try {
       await IOUtils.makeDirectory(scanDir);
       const size = `-size=${C.SCAN_SIZE}x${C.SCAN_SIZE}`;
-      const render = (format, mode, name) => Zotero.Utilities.Internal.exec(this.ddjvuPath, [
-        `-format=${format}`, `-mode=${mode}`, size, "-eachpage", djvuPath, PathUtils.join(scanDir, name)
-      ]).catch(e => this.log(`Page scan (${mode}) incomplete: ${e.message}`));
+      const render = (format, mode, name) => this.execWithTimeout(
+        this.ddjvuPath,
+        [`-format=${format}`, `-mode=${mode}`, size, "-eachpage", djvuPath, PathUtils.join(scanDir, name)],
+        { timeoutMs: 180000, progress }
+      ).catch(e => {
+        if (progress?.cancelled || this._isShuttingDown) throw e;
+        this.log(`Page scan (${mode}) incomplete: ${e.message}`);
+      });
       await Promise.all([
         render("ppm", "color", "full_%d.ppm"),
         render("pgm", "black", "mask_%d.pgm")
       ]);
 
       for (let p = 1; p <= totalPages; p++) {
+        if (progress?.cancelled || this._isShuttingDown) {
+          throw new Error("Cancelled by user");
+        }
         try {
           const full = this.parsePnm(await IOUtils.read(PathUtils.join(scanDir, `full_${p}.ppm`)));
           const mask = this.parsePnm(await IOUtils.read(PathUtils.join(scanDir, `mask_${p}.pgm`)));
@@ -1355,6 +1610,9 @@ class ZoteroDJVUConverter {
         }
       }
     } catch (e) {
+      if (progress?.cancelled || this._isShuttingDown || e.message === "Cancelled by user") {
+        throw e;
+      }
       this.log(`Page scan failed: ${e.message}`);
       for (let p = 1; p <= totalPages; p++) colorPages.add(p);
     } finally {
@@ -1439,9 +1697,9 @@ class ZoteroDJVUConverter {
 
           for (const pattern of patterns) {
             try {
-              await Zotero.Utilities.Internal.exec("cmd.exe", ["/c",
-                `taskkill /F /IM "${pattern}" 2>nul`
-              ]);
+              await this.execWithTimeout("cmd.exe", ["/c",
+                `taskkill /F /T /IM "${pattern}" 2>nul`
+              ], { timeoutMs: 10000, allowDuringShutdown: true });
             } catch (e) {
               // Process might not exist or already be dead
             }
@@ -1451,16 +1709,19 @@ class ZoteroDJVUConverter {
         }
       }
     } else {
-      // Unix: Kill by PID from file
+      // Unix: Kill by PGID (= PID of session leader) from file, escalating to SIGKILL
       try {
         const pidContent = await Zotero.File.getContentsAsync(pidFile);
         const pid = parseInt(pidContent.trim(), 10);
         if (pid > 0) {
-          this.log(`Killing process with PID: ${pid}`);
-          // Kill the process group to ensure child processes are also killed
-          await Zotero.Utilities.Internal.exec("/bin/sh", ["-c",
-            `kill -TERM -${pid} 2>/dev/null || kill -TERM ${pid} 2>/dev/null || true`
-          ]);
+          this.log(`Killing process group with PGID: ${pid}`);
+          const killScript =
+            `kill -TERM -${pid} 2>/dev/null || kill -TERM ${pid} 2>/dev/null || true; ` +
+            `i=0; while [ $i -lt 5 ]; do ` +
+            `kill -0 -${pid} 2>/dev/null || kill -0 ${pid} 2>/dev/null || break; ` +
+            `sleep 0.2; i=$((i + 1)); done; ` +
+            `kill -KILL -${pid} 2>/dev/null || kill -KILL ${pid} 2>/dev/null || true`;
+          await this.execWithTimeout("/bin/sh", ["-c", killScript], { timeoutMs: 10000, allowDuringShutdown: true });
         }
       } catch (e) {
         this.log(`Could not kill process: ${e.message}`);
@@ -1659,7 +1920,7 @@ class ZoteroDJVUConverter {
   }
 
   // Get page count from PDF using pdfinfo
-  async getPdfPageCount(pdfPath) {
+  async getPdfPageCount(pdfPath, progress = null) {
     try {
       if (!this.pdfinfoPath) return null;
 
@@ -1673,12 +1934,12 @@ class ZoteroDJVUConverter {
         const escapedPdfWin = this.escapeWindowsPath(pdfPath);
         const escapedTempWin = this.escapeWindowsPath(tempFile);
         const cmd = `"${escapedToolWin}" "${escapedPdfWin}" 2>nul | findstr /i "^Pages:" > "${escapedTempWin}"`;
-        await Zotero.Utilities.Internal.exec("cmd.exe", ["/c", cmd]);
+        await this.execWithTimeout("cmd.exe", ["/c", cmd], { timeoutMs: 30000, progress });
       } else {
         // pdfPath is now a safe temp path with ASCII-only characters, no escaping needed
-        await Zotero.Utilities.Internal.exec("/bin/sh", ["-c",
+        await this.execWithTimeout("/bin/sh", ["-c",
           `export LANG=en_US.UTF-8; "${this.pdfinfoPath}" "${pdfPath}" 2>/dev/null | grep -i "^Pages:" > "${tempFile}"`
-        ]);
+        ], { timeoutMs: 30000, progress });
       }
 
       await Zotero.Promise.delay(100);
@@ -1708,13 +1969,13 @@ class ZoteroDJVUConverter {
 
   // Remove the first page (cover) from a PDF in place using qpdf or ghostscript
   // Returns true if the page was removed, false if skipped or failed
-  async removeFirstPdfPage(pdfPath) {
+  async removeFirstPdfPage(pdfPath, progress = null) {
     if (!this.canRemovePdfCover()) {
       this.log("Cannot remove cover: qpdf/ghostscript not found");
       return false;
     }
 
-    const pageCount = await this.getPdfPageCount(pdfPath);
+    const pageCount = await this.getPdfPageCount(pdfPath, progress);
     if (pageCount !== null && pageCount <= 1) {
       this.log("Skipping cover removal: PDF has only one page");
       return false;
@@ -1738,9 +1999,9 @@ class ZoteroDJVUConverter {
       }
 
       if (this.isWindows()) {
-        await Zotero.Utilities.Internal.exec("cmd.exe", ["/c", `${cmd} 2>nul`]);
+        await this.execWithTimeout("cmd.exe", ["/c", `${cmd} 2>nul`], { timeoutMs: 120000, progress });
       } else {
-        await Zotero.Utilities.Internal.exec("/bin/sh", ["-c", `export LANG=en_US.UTF-8; ${cmd} 2>/dev/null`]);
+        await this.execWithTimeout("/bin/sh", ["-c", `export LANG=en_US.UTF-8; ${cmd} 2>/dev/null`], { timeoutMs: 120000, progress });
       }
 
       // Verify output before replacing the original
@@ -1778,7 +2039,7 @@ class ZoteroDJVUConverter {
       return false;
     }
 
-    const inputSize = this.getFileSize(pdfPath);
+    const inputSize = await this.getFileSize(pdfPath);
 
     // Use temp paths with safe ASCII names to avoid shell escaping issues
     const tempDir = Zotero.getTempDirectory().path;
@@ -1814,16 +2075,36 @@ class ZoteroDJVUConverter {
 
     return new Promise((resolve) => {
       const startTime = Date.now();
+      let pollTimer = null;
+      let finished = false;
 
-      const checkInterval = setInterval(async () => {
+      const finishPoll = (result) => {
+        if (finished) return;
+        finished = true;
+        this._clearTrackedTimeout(pollTimer);
+        pollTimer = null;
+        this._activePollAborts.delete(abortOnShutdown);
+        resolve(result);
+      };
+
+      const abortOnShutdown = () => finishPoll(false);
+      this._activePollAborts.add(abortOnShutdown);
+
+      const scheduleNext = () => {
+        if (finished || this._isShuttingDown) return;
+        pollTimer = this._setTrackedTimeout(poll, ZoteroDJVUConverter.POLL_INTERVAL_FAST);
+      };
+
+      const poll = async () => {
+        pollTimer = null;
+        if (finished) return;
         try {
-          if (progress.cancelled) {
-            clearInterval(checkInterval);
+          if (progress.cancelled || this._isShuttingDown) {
             await this.killBackgroundProcess(pidFile, gsPattern);
             this._activeProcesses.delete(pidFile);
             await cleanup();
             this.log(`${statusText}: cancelled`);
-            resolve(false);
+            finishPoll(false);
             return;
           }
 
@@ -1836,9 +2117,8 @@ class ZoteroDJVUConverter {
           try { error = await IOUtils.exists(errorFile); } catch (e) {}
 
           if (done) {
-            clearInterval(checkInterval);
             this._activeProcesses.delete(pidFile);
-            const outputSize = this.getFileSize(tempOutput);
+            const outputSize = await this.getFileSize(tempOutput);
             let replaced = false;
             if (outputSize > 0 && opts.shouldReplace(inputSize, outputSize)) {
               try {
@@ -1852,28 +2132,30 @@ class ZoteroDJVUConverter {
               this.log(`${statusText}: keeping original (output was ${this.formatSize(outputSize)})`);
             }
             await cleanup();
-            resolve(replaced);
+            finishPoll(replaced);
           } else if (error) {
-            clearInterval(checkInterval);
             this._activeProcesses.delete(pidFile);
             await cleanup();
             this.log(`${statusText}: failed, keeping original`);
-            resolve(false);
+            finishPoll(false);
           } else if (Date.now() - startTime >= ZoteroDJVUConverter.TIMEOUT_DOWNSAMPLE) {
-            clearInterval(checkInterval);
             await this.killBackgroundProcess(pidFile, gsPattern);
             this._activeProcesses.delete(pidFile);
             await cleanup();
             this.log(`${statusText}: timed out, keeping original`);
-            resolve(false);
+            finishPoll(false);
+          } else {
+            scheduleNext();
           }
         } catch (e) {
-          clearInterval(checkInterval);
+          this._activeProcesses.delete(pidFile);
           this.log(`${statusText}: polling error: ${e.message}`);
           await cleanup();
-          resolve(false);
+          finishPoll(false);
         }
-      }, ZoteroDJVUConverter.POLL_INTERVAL_FAST);
+      };
+
+      scheduleNext();
     });
   }
 
@@ -1925,12 +2207,12 @@ class ZoteroDJVUConverter {
 
         // Fall back to 'where' command
         const cmd = `where ${name} > "${escapedTempFile}" 2>nul`;
-        await Zotero.Utilities.Internal.exec("cmd.exe", ["/c", cmd]);
+        await this.execWithTimeout("cmd.exe", ["/c", cmd], { timeoutMs: 10000 });
       } else {
         // Unix: Use 'which' with expanded PATH
         const escapedTempFile = this.escapeShellPath(tempFile);
         const cmd = `${this.getPathExport()} which ${name} > "${escapedTempFile}" 2>/dev/null`;
-        await Zotero.Utilities.Internal.exec("/bin/sh", ["-c", cmd]);
+        await this.execWithTimeout("/bin/sh", ["-c", cmd], { timeoutMs: 10000 });
       }
 
       // Small delay to ensure file is written
@@ -2050,37 +2332,79 @@ class ZoteroDJVUConverter {
 
   async shutdown() {
     this.log("Shutting down...");
+    this._isShuttingDown = true;
 
-    // Clear auto-convert timer and pending items
+    // Unregister notifier immediately so no new events fire during teardown
+    if (this.notifierID) {
+      Zotero.Notifier.unregisterObserver(this.notifierID);
+      this.notifierID = null;
+    }
+
+    // Clear auto-convert timer and all tracked timers (polling, 60s cleanup, etc.)
     if (this._autoConvertTimer) {
-      clearTimeout(this._autoConvertTimer);
+      this._clearTrackedTimeout(this._autoConvertTimer);
       this._autoConvertTimer = null;
     }
+    for (const id of Array.from(this._activeTimers)) {
+      clearTimeout(id);
+    }
+    this._activeTimers.clear();
     this._pendingAutoConvertItems = [];
+    this._processingItemIds.clear();
+
+    // Close any open modal options dialog (removes keydown listener + resolves null)
+    this.closeActiveDialog();
+
+    // Mark active progress cancelled and remove any floating progress dialogs
+    if (this._activeProgress) {
+      this._activeProgress.cancelled = true;
+      try { this._activeProgress.close(); } catch (e) {}
+      this._activeProgress = null;
+    }
+    try {
+      for (const win of Zotero.getMainWindows()) {
+        const el = win.document?.getElementById("djvu-progress-dialog");
+        if (el) el.remove();
+      }
+    } catch (e) {}
+
+    // Cancel any queued operations and abort waiting poll loops
+    this.cancelAllOperations();
+    for (const abort of Array.from(this._activePollAborts)) {
+      try { abort(); } catch (e) {}
+    }
+    this._activePollAborts.clear();
+
+    // Terminate any active Subprocess instances from execWithTimeout
+    if (this._activeSubprocesses && this._activeSubprocesses.size > 0) {
+      for (const proc of Array.from(this._activeSubprocesses)) {
+        try { proc.kill(500); } catch (e) {}
+      }
+      this._activeSubprocesses.clear();
+    }
 
     // Kill all active background processes
     if (this._activeProcesses && this._activeProcesses.size > 0) {
       this.log(`Killing ${this._activeProcesses.size} active process(es)...`);
-      for (const [pidFile, processPattern] of this._activeProcesses) {
+      const entries = Array.from(this._activeProcesses.entries());
+      this._activeProcesses.clear();
+      await Promise.all(entries.map(async ([pidFile, processPattern]) => {
         try {
           await this.killBackgroundProcess(pidFile, processPattern);
           this.log(`Killed process: ${processPattern}`);
         } catch (e) {
           this.log(`Failed to kill process ${processPattern}: ${e.message}`);
         }
-      }
+      }));
       // Also kill tesseract on Windows if ocrmypdf was running
       if (this.isWindows()) {
         try {
-          await Zotero.Utilities.Internal.exec("cmd.exe", ["/c", "taskkill /F /IM tesseract.exe 2>nul"]);
+          await this.execWithTimeout("cmd.exe", ["/c", "taskkill /F /T /IM tesseract.exe 2>nul"], {
+            timeoutMs: 10000,
+            allowDuringShutdown: true
+          });
         } catch (e) {}
       }
-      this._activeProcesses.clear();
-    }
-
-    if (this.notifierID) {
-      Zotero.Notifier.unregisterObserver(this.notifierID);
-      this.notifierID = null;
     }
   }
 
@@ -2144,11 +2468,12 @@ class ZoteroDJVUConverter {
     menu.appendChild(compressMenuItem);
 
     // Add listener to show/hide items based on selection
-    // Store reference for cleanup
-    this._menuPopupHandler = () => {
+    // Store per-window reference in WeakMap so multiple windows never leak listeners
+    const handler = () => {
       self.updateContextMenuVisibility(window);
     };
-    menu.addEventListener("popupshowing", this._menuPopupHandler);
+    this._menuPopupHandlers.set(window, handler);
+    menu.addEventListener("popupshowing", handler);
 
     this.log("Context menu items added");
   }
@@ -2158,9 +2483,11 @@ class ZoteroDJVUConverter {
 
     // Remove event listener
     const menu = doc.getElementById("zotero-itemmenu");
-    if (menu && this._menuPopupHandler) {
-      menu.removeEventListener("popupshowing", this._menuPopupHandler);
+    const handler = this._menuPopupHandlers.get(window);
+    if (menu && handler) {
+      menu.removeEventListener("popupshowing", handler);
     }
+    this._menuPopupHandlers.delete(window);
 
     // Remove menu items
     const ids = [
@@ -2217,8 +2544,12 @@ class ZoteroDJVUConverter {
       }
     };
 
-    for (const item of items) {
-      if (item.deleted) continue;
+    // Cap scan on large selections and exit as soon as both types are found
+    const maxScan = Math.min(items.length, 50);
+    for (let i = 0; i < maxScan; i++) {
+      if (hasDjvu && hasPdf) break;
+      const item = items[i];
+      if (!item || item.deleted) continue;
       if (item.isAttachment()) {
         checkAttachment(item);
       } else {
@@ -2228,6 +2559,7 @@ class ZoteroDJVUConverter {
           const attachment = Zotero.Items.get(attID);
           if (attachment) {
             checkAttachment(attachment);
+            if (hasDjvu && hasPdf) break;
           }
         }
       }
@@ -2258,6 +2590,12 @@ class ZoteroDJVUConverter {
     const items = zoteroPane.getSelectedItems();
     this.log(`Selected items: ${items ? items.length : 0}`);
     if (!items || items.length === 0) return;
+
+    // Cap auto-convert batch size
+    if (djvuItems.length > ZoteroDJVUConverter.MAX_BATCH_FILES) {
+      this.log(`Capping auto-convert batch from ${djvuItems.length} to ${ZoteroDJVUConverter.MAX_BATCH_FILES}`);
+      djvuItems = djvuItems.slice(0, ZoteroDJVUConverter.MAX_BATCH_FILES);
+    }
 
     // Check if ddjvu is available
     if (!this.ddjvuFound) {
@@ -2356,7 +2694,8 @@ class ZoteroDJVUConverter {
       }
       const doc = win.document;
 
-      // Remove any existing dialog
+      // Close any existing dialog cleanly (removes its keydown listener and resolves null)
+      this.closeActiveDialog();
       const existing = doc.getElementById("djvu-options-dialog");
       if (existing) existing.remove();
 
@@ -2477,16 +2816,25 @@ class ZoteroDJVUConverter {
       const replaceRadio = radios.replace;
 
       // Cleanup function
+      let settled = false;
       const cleanup = () => {
         doc.removeEventListener("keydown", handleKeydown);
         if (overlay.parentNode) overlay.remove();
       };
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (this._closeActiveDialog === closeDialog) this._closeActiveDialog = null;
+        cleanup();
+        resolve(value);
+      };
+      const closeDialog = () => finish(null);
+      this._closeActiveDialog = closeDialog;
 
       // Keyboard handler
       const handleKeydown = (e) => {
         if (e.key === "Escape") {
-          cleanup();
-          resolve(null);
+          finish(null);
         } else if (e.key === "Enter") {
           convertBtn.click();
         }
@@ -2497,15 +2845,13 @@ class ZoteroDJVUConverter {
       const buttonContainer = this.createButtonsContainer(doc);
 
       const cancelBtn = this.createButton(doc, "Cancel", false, () => {
-        cleanup();
-        resolve(null);
+        finish(null);
       });
 
       const convertBtn = this.createButton(doc, `Convert ${fileCount} Files`, true, () => {
         const selectedLangs = langChecks.filter(c => c.checked).map(c => c.value);
         const ocrLangs = selectedLangs.length > 0 ? selectedLangs.join("+") : "eng";
-        cleanup();
-        resolve({
+        finish({
           addOcr: ocrCheckbox.checked,
           ocrLanguages: ocrLangs,
           compressLevel: compressSelect.value,
@@ -2620,8 +2966,8 @@ class ZoteroDJVUConverter {
       inputSize = stat.size;
     } catch (e) {}
 
-    const ocrPdfPath = filePath.replace(/\.pdf$/i, "_ocr.pdf");
-    const pageCount = await this.getPdfPageCount(filePath);
+      const ocrPdfPath = filePath.replace(/\.pdf$/i, "_ocr.pdf");
+      const pageCount = await this.getPdfPageCount(filePath, progress);
 
     try {
       const ocrSuccess = await this.runOcrWithProgress(
@@ -2638,7 +2984,7 @@ class ZoteroDJVUConverter {
         options.bwTextPages
       );
 
-      if (ocrSuccess && Zotero.File.pathToFile(ocrPdfPath).exists()) {
+      if (ocrSuccess && await IOUtils.exists(ocrPdfPath)) {
         // Check if cancelled BEFORE modifying original file
         if (progress.cancelled) {
           try { await IOUtils.remove(ocrPdfPath); } catch (err) {}
@@ -2676,6 +3022,7 @@ class ZoteroDJVUConverter {
       }
       const doc = win.document;
 
+      this.closeActiveDialog();
       const existing = doc.getElementById("djvu-options-dialog");
       if (existing) existing.remove();
 
@@ -2744,16 +3091,25 @@ class ZoteroDJVUConverter {
       dialog.appendChild(bwLabel);
 
       // Cleanup function
+      let settled = false;
       const cleanup = () => {
         doc.removeEventListener("keydown", handleKeydown);
         if (overlay.parentNode) overlay.remove();
       };
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (this._closeActiveDialog === closeDialog) this._closeActiveDialog = null;
+        cleanup();
+        resolve(value);
+      };
+      const closeDialog = () => finish(null);
+      this._closeActiveDialog = closeDialog;
 
       // Keyboard handler
       const handleKeydown = (e) => {
         if (e.key === "Escape") {
-          cleanup();
-          resolve(null);
+          finish(null);
         } else if (e.key === "Enter") {
           ocrBtn.click();
         }
@@ -2764,14 +3120,12 @@ class ZoteroDJVUConverter {
       const buttonContainer = this.createButtonsContainer(doc);
 
       const cancelBtn = this.createButton(doc, "Cancel", false, () => {
-        cleanup();
-        resolve(null);
+        finish(null);
       });
 
       const ocrBtn = this.createButton(doc, `Add OCR to ${fileCount} Files`, true, () => {
         const selectedLangs = langChecks.filter(c => c.checked).map(c => c.value);
-        cleanup();
-        resolve({
+        finish({
           forceOcr: forceCheckbox.checked,
           languages: selectedLangs.length > 0 ? selectedLangs.join("+") : "eng",
           optimizeLevel: parseInt(compressSelect.value, 10),
@@ -2846,7 +3200,7 @@ class ZoteroDJVUConverter {
       const item = pdfItems[0];
       const filePath = await item.getFilePathAsync();
       const filename = item.getField("title") || this.getBasename(filePath) || "file.pdf";
-      const fileSize = this.getFileSize(filePath);
+      const fileSize = await this.getFileSize(filePath);
       options = await this.showCompressionOptionsDialog(filename, fileSize);
     } else {
       options = await this.showBatchCompressionOptionsDialog(pdfItems.length);
@@ -2868,13 +3222,13 @@ class ZoteroDJVUConverter {
     this.log(`Compressing file ${fileNum}: ${filename}`);
 
     // Size before any modification, so reported savings include cover removal
-    const originalSize = this.getFileSize(filePath);
+    const originalSize = await this.getFileSize(filePath);
 
     // Remove cover first so compression runs on the final page set
     let coverRemoved = false;
     if (options.removeCover) {
       progress.updateText(`${getBatchPrefix()}Removing cover: ${this.truncateFilename(filename, 30)}`);
-      coverRemoved = await this.removeFirstPdfPage(filePath);
+      coverRemoved = await this.removeFirstPdfPage(filePath, progress);
     }
 
     // Optional lossy image downsampling (off by default)
@@ -2885,7 +3239,7 @@ class ZoteroDJVUConverter {
 
     const optimizeLevel = ZoteroDJVUConverter.getOptimizeLevel(options.compressLevel);
     const compressedPath = filePath.replace(/\.pdf$/i, "_compressed.pdf");
-    const pageCount = await this.getPdfPageCount(filePath);
+    const pageCount = await this.getPdfPageCount(filePath, progress);
 
     try {
       const success = await this.runOcrWithProgress(
@@ -2902,7 +3256,7 @@ class ZoteroDJVUConverter {
         options.bwTextPages
       );
 
-      if (success && Zotero.File.pathToFile(compressedPath).exists()) {
+      if (success && await IOUtils.exists(compressedPath)) {
         // Check if cancelled BEFORE modifying original file
         if (progress.cancelled) {
           try { await IOUtils.remove(compressedPath); } catch (err) {}
@@ -2910,11 +3264,8 @@ class ZoteroDJVUConverter {
         }
 
         // Compare file sizes - only replace if compressed is smaller
-        let inputSize = 0, outputSize = 0;
-        try {
-          inputSize = Zotero.File.pathToFile(filePath).fileSize;
-          outputSize = Zotero.File.pathToFile(compressedPath).fileSize;
-        } catch (err) {}
+        const inputSize = await this.getFileSize(filePath);
+        const outputSize = await this.getFileSize(compressedPath);
 
         if (outputSize > 0 && outputSize < inputSize) {
           // Compressed file is smaller - replace original
@@ -2948,6 +3299,7 @@ class ZoteroDJVUConverter {
       }
       const doc = win.document;
 
+      this.closeActiveDialog();
       const existing = doc.getElementById("djvu-options-dialog");
       if (existing) existing.remove();
 
@@ -2991,16 +3343,25 @@ class ZoteroDJVUConverter {
       }
 
       // Cleanup function
+      let settled = false;
       const cleanup = () => {
         doc.removeEventListener("keydown", handleKeydown);
         if (overlay.parentNode) overlay.remove();
       };
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (this._closeActiveDialog === closeDialog) this._closeActiveDialog = null;
+        cleanup();
+        resolve(value);
+      };
+      const closeDialog = () => finish(null);
+      this._closeActiveDialog = closeDialog;
 
       // Keyboard handler
       const handleKeydown = (e) => {
         if (e.key === "Escape") {
-          cleanup();
-          resolve(null);
+          finish(null);
         } else if (e.key === "Enter") {
           compressBtn.click();
         }
@@ -3011,13 +3372,11 @@ class ZoteroDJVUConverter {
       const buttonContainer = this.createButtonsContainer(doc);
 
       const cancelBtn = this.createButton(doc, "Cancel", false, () => {
-        cleanup();
-        resolve(null);
+        finish(null);
       });
 
       const compressBtn = this.createButton(doc, `Compress ${fileCount} Files`, true, () => {
-        cleanup();
-        resolve({
+        finish({
           compressLevel: levelSelect.value,
           removeCover: coverCheck.checked,
           ...lossySection.getOptions()
@@ -3052,11 +3411,11 @@ class ZoteroDJVUConverter {
         const escapedPdfWin = this.escapeWindowsPath(filePath);
         const escapedTxtWin = this.escapeWindowsPath(tempTextFile);
         const cmd = `"${escapedToolWin}" -f 1 -l 3 "${escapedPdfWin}" "${escapedTxtWin}" 2>nul`;
-        await Zotero.Utilities.Internal.exec("cmd.exe", ["/c", cmd]);
+        await this.execWithTimeout("cmd.exe", ["/c", cmd], { timeoutMs: 30000 });
       } else {
         // Set LANG for UTF-8 support (needed for non-ASCII filenames like Cyrillic)
         const cmd = `export LANG=en_US.UTF-8; "${this.pdftotextPath}" -f 1 -l 3 "${escapedPdf}" "${escapedTxt}" 2>/dev/null`;
-        await Zotero.Utilities.Internal.exec("/bin/sh", ["-c", cmd]);
+        await this.execWithTimeout("/bin/sh", ["-c", cmd], { timeoutMs: 30000 });
       }
 
       // Wait a bit for file to be written
@@ -3096,7 +3455,8 @@ class ZoteroDJVUConverter {
       }
       const doc = win.document;
 
-      // Remove any existing dialog
+      // Close any existing dialog cleanly (removes its keydown listener and resolves null)
+      this.closeActiveDialog();
       const existing = doc.getElementById("djvu-ocr-dialog");
       if (existing) existing.remove();
 
@@ -3164,23 +3524,31 @@ class ZoteroDJVUConverter {
       dialog.appendChild(bwLabel);
 
       // Cleanup function
+      let settled = false;
       const cleanup = () => {
         doc.removeEventListener("keydown", handleKeydown);
         if (overlay.parentNode) overlay.remove();
       };
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (this._closeActiveDialog === closeDialog) this._closeActiveDialog = null;
+        cleanup();
+        resolve(value);
+      };
+      const closeDialog = () => finish(null);
+      this._closeActiveDialog = closeDialog;
 
       // Buttons
       const buttons = this.createButtonsContainer(doc);
       buttons.appendChild(this.createButton(doc, "Cancel", false, () => {
-        cleanup();
-        resolve(null);
+        finish(null);
       }));
 
       const okBtn = this.createButton(doc, hasExistingText ? "Redo OCR" : "Add OCR", true, () => {
         const selectedLangs = langChecks.filter(c => c.checked).map(c => c.value);
         const ocrLangs = selectedLangs.length > 0 ? selectedLangs.join("+") : "eng";
-        cleanup();
-        resolve({
+        finish({
           languages: ocrLangs,
           optimizeLevel: ZoteroDJVUConverter.getOptimizeLevel(optimizeSelect.value),
           bwTextPages: bwCheck.checked
@@ -3196,8 +3564,7 @@ class ZoteroDJVUConverter {
 
       const handleKeydown = (e) => {
         if (e.key === "Escape") {
-          cleanup();
-          resolve(null);
+          finish(null);
         } else if (e.key === "Enter") {
           okBtn.click();
         }
@@ -3207,10 +3574,18 @@ class ZoteroDJVUConverter {
   }
 
   showCompressionOptionsDialog(filename, fileSize) {
-    const window = Zotero.getMainWindow();
-    const doc = window.document;
-
     return new Promise((resolve) => {
+      const window = Zotero.getMainWindow();
+      if (!window) {
+        resolve(null);
+        return;
+      }
+      const doc = window.document;
+
+      this.closeActiveDialog();
+      const existing = doc.getElementById("djvu-compression-dialog-overlay");
+      if (existing) existing.remove();
+
       const S = ZoteroDJVUConverter.STYLES;
       const overlay = this.createOverlay(doc, "djvu-compression-dialog-overlay");
       const dialog = this.createDialog(doc);
@@ -3254,20 +3629,28 @@ class ZoteroDJVUConverter {
       }
 
       // Cleanup function
+      let settled = false;
       const cleanup = () => {
         doc.removeEventListener("keydown", handleKeydown);
         if (overlay.parentNode) overlay.remove();
       };
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (this._closeActiveDialog === closeDialog) this._closeActiveDialog = null;
+        cleanup();
+        resolve(value);
+      };
+      const closeDialog = () => finish(null);
+      this._closeActiveDialog = closeDialog;
 
       // Buttons
       const buttons = this.createButtonsContainer(doc);
       buttons.appendChild(this.createButton(doc, "Cancel", false, () => {
-        cleanup();
-        resolve(null);
+        finish(null);
       }));
       const compressBtn = this.createButton(doc, "Compress", true, () => {
-        cleanup();
-        resolve({
+        finish({
           compressLevel: levelSelect.value,
           removeCover: coverCheck.checked,
           ...lossySection.getOptions()
@@ -3283,8 +3666,7 @@ class ZoteroDJVUConverter {
 
       const handleKeydown = (e) => {
         if (e.key === "Escape") {
-          cleanup();
-          resolve(null);
+          finish(null);
         } else if (e.key === "Enter") {
           compressBtn.click();
         }
@@ -3347,20 +3729,17 @@ class ZoteroDJVUConverter {
     try {
       progress = this.showProgress("Adding OCR layer...");
       // Get original size
-      let inputSize = 0;
-      try {
-        inputSize = Zotero.File.pathToFile(filePath).fileSize;
-      } catch (e) {}
+      const inputSize = await this.getFileSize(filePath);
 
       // Get page count for progress display
-      const pageCount = await this.getPdfPageCount(filePath);
+      const pageCount = await this.getPdfPageCount(filePath, progress);
       this.log(`PDF has ${pageCount || "unknown"} pages`);
 
       // If redoing OCR, use force mode
       const forceOcr = hasExistingText;
       const ocrSuccess = await this.runOcrWithProgress(filePath, ocrPdfPath, progress, forceOcr, options.languages, pageCount, optimizeLevel);
 
-      if (ocrSuccess && Zotero.File.pathToFile(ocrPdfPath).exists()) {
+      if (ocrSuccess && await IOUtils.exists(ocrPdfPath)) {
         // Check if cancelled BEFORE modifying original file
         if (progress.cancelled) {
           try { await IOUtils.remove(ocrPdfPath); } catch (e) {}
@@ -3372,10 +3751,7 @@ class ZoteroDJVUConverter {
         await IOUtils.remove(filePath);
         await IOUtils.move(ocrPdfPath, filePath);
 
-        let finalSize = 0;
-        try {
-          finalSize = Zotero.File.pathToFile(filePath).fileSize;
-        } catch (e) {}
+        const finalSize = await this.getFileSize(filePath);
 
         let sizeInfo = `${this.formatSize(inputSize)} → ${this.formatSize(finalSize)}`;
 
@@ -3443,10 +3819,7 @@ class ZoteroDJVUConverter {
     const filename = item.getField("title") || this.getBasename(filePath);
 
     // Get original size
-    let inputSize = 0;
-    try {
-      inputSize = Zotero.File.pathToFile(filePath).fileSize;
-    } catch (e) {}
+    const inputSize = await this.getFileSize(filePath);
 
     // Show compression options dialog
     const compressionLevel = await this.showCompressionOptionsDialog(filename, inputSize);
@@ -3464,7 +3837,7 @@ class ZoteroDJVUConverter {
       const optimizeLevel = ZoteroDJVUConverter.getOptimizeLevel(compressionLevel);
 
       // Get page count for progress display
-      const pageCount = await this.getPdfPageCount(filePath);
+      const pageCount = await this.getPdfPageCount(filePath, progress);
 
       // Use ocrmypdf with skipOcr=true to only apply optimization without OCR
       const compressedPath = filePath.replace(/\.pdf$/i, "_compressed.pdf");
@@ -3487,12 +3860,9 @@ class ZoteroDJVUConverter {
         return;
       }
 
-      if (success && Zotero.File.pathToFile(compressedPath).exists()) {
+      if (success && await IOUtils.exists(compressedPath)) {
         // Compare file sizes BEFORE replacing - only replace if compressed is smaller
-        let outputSize = 0;
-        try {
-          outputSize = Zotero.File.pathToFile(compressedPath).fileSize;
-        } catch (e) {}
+        const outputSize = await this.getFileSize(compressedPath);
 
         if (outputSize > 0 && outputSize < inputSize) {
           // Compressed file is smaller - replace original
@@ -3545,43 +3915,52 @@ class ZoteroDJVUConverter {
     const callback = {
       notify: async function (event, type, ids, extraData) {
         try {
+          if (event !== "add" || type !== "item") return;
+          if (self._isShuttingDown) return;
+          if (Zotero.Sync?.Runner?.syncing) return;
+
           self.log(`Notifier triggered: event=${event}, type=${type}, ids=${JSON.stringify(ids)}`);
 
-          if (event === "add" && type === "item") {
-            // Wait a bit for Zotero to finish processing the items
-            await Zotero.Promise.delay(300);
+          // Wait a bit for Zotero to finish processing the items
+          await Zotero.Promise.delay(300);
+          if (self._isShuttingDown || Zotero.Sync?.Runner?.syncing) return;
 
-            // Check each item and add valid DJVU files to pending list
-            for (const id of ids) {
-              const item = await self.getDjvuItemIfValid(id);
-              if (item) {
-                // Avoid duplicates
-                if (!self._pendingAutoConvertItems.some(i => i.id === item.id)) {
-                  self._pendingAutoConvertItems.push(item);
-                  self.log(`Added DJVU to pending list: ${item.getField("title")} (${self._pendingAutoConvertItems.length} pending)`);
-                }
+          // Check each item and add valid DJVU files to pending list (capped to MAX_BATCH_FILES)
+          for (const id of ids) {
+            if (self._pendingAutoConvertItems.length >= ZoteroDJVUConverter.MAX_BATCH_FILES) {
+              self.log(`Auto-convert batch limit (${ZoteroDJVUConverter.MAX_BATCH_FILES}) reached, skipping remaining items`);
+              break;
+            }
+            const item = await self.getDjvuItemIfValid(id);
+            if (item) {
+              // Avoid duplicates
+              if (!self._pendingAutoConvertItems.some(i => i.id === item.id)) {
+                self._pendingAutoConvertItems.push(item);
+                self.log(`Added DJVU to pending list: ${item.getField("title")} (${self._pendingAutoConvertItems.length} pending)`);
               }
             }
+          }
 
-            // Reset debounce timer - process after DEBOUNCE_MS of no new files
-            if (self._autoConvertTimer) {
-              clearTimeout(self._autoConvertTimer);
-            }
+          // Reset debounce timer - process after DEBOUNCE_MS of no new files
+          if (self._autoConvertTimer) {
+            self._clearTrackedTimeout(self._autoConvertTimer);
+            self._autoConvertTimer = null;
+          }
 
-            if (self._pendingAutoConvertItems.length > 0) {
-              self._autoConvertTimer = setTimeout(async () => {
-                try {
-                  const items = self._pendingAutoConvertItems.slice(); // Copy array
-                  self._pendingAutoConvertItems = []; // Clear pending
-                  self._autoConvertTimer = null;
+          if (self._pendingAutoConvertItems.length > 0 && !self._isShuttingDown) {
+            self._autoConvertTimer = self._setTrackedTimeout(async () => {
+              try {
+                const items = self._pendingAutoConvertItems.slice(0, ZoteroDJVUConverter.MAX_BATCH_FILES);
+                self._pendingAutoConvertItems = []; // Clear pending
+                self._autoConvertTimer = null;
 
-                  self.log(`Debounce complete: processing ${items.length} DJVU file(s)`);
-                  await self.handleAutoConvert(items);
-                } catch (e) {
-                  self.log(`Error in auto-convert timer: ${e.message}`);
-                }
-              }, DEBOUNCE_MS);
-            }
+                if (self._isShuttingDown) return;
+                self.log(`Debounce complete: processing ${items.length} DJVU file(s)`);
+                await self.handleAutoConvert(items);
+              } catch (e) {
+                self.log(`Error in auto-convert timer: ${e.message}`);
+              }
+            }, DEBOUNCE_MS);
           }
         } catch (e) {
           self.log(`Error in notifier callback: ${e.message}`);
@@ -3603,7 +3982,7 @@ class ZoteroDJVUConverter {
       }
 
       const item = await Zotero.Items.getAsync(id);
-      if (!item || item.deleted || !item.isAttachment()) {
+      if (!item || item.deleted || item.isFeedItem || !item.isAttachment()) {
         return null;
       }
 
@@ -3624,6 +4003,12 @@ class ZoteroDJVUConverter {
   // Handle automatic conversion of DJVU files added to library
   async handleAutoConvert(djvuItems) {
     if (djvuItems.length === 0) return;
+
+    // Cap auto-convert batch size
+    if (djvuItems.length > ZoteroDJVUConverter.MAX_BATCH_FILES) {
+      this.log(`Capping auto-convert batch from ${djvuItems.length} to ${ZoteroDJVUConverter.MAX_BATCH_FILES}`);
+      djvuItems = djvuItems.slice(0, ZoteroDJVUConverter.MAX_BATCH_FILES);
+    }
 
     // Check if ddjvu is available
     if (!this.ddjvuFound) {
@@ -3686,8 +4071,8 @@ class ZoteroDJVUConverter {
     await this.enqueueOperation("convert", djvuItems, options);
 
     // Clear processing markers after a delay to prevent race conditions
-    // The delay ensures the queue has time to start processing before IDs are cleared
-    setTimeout(() => {
+    // Tracked so shutdown() clears the timer cleanly
+    this._setTrackedTimeout(() => {
       for (const id of itemIds) {
         this._processingItemIds.delete(id);
       }
@@ -3704,7 +4089,8 @@ class ZoteroDJVUConverter {
       }
       const doc = win.document;
 
-      // Remove any existing dialog
+      // Close any existing dialog cleanly (removes its keydown listener and resolves null)
+      this.closeActiveDialog();
       const existing = doc.getElementById("djvu-options-dialog");
       if (existing) existing.remove();
 
@@ -3826,16 +4212,25 @@ class ZoteroDJVUConverter {
       const replaceRadio = radios.replace;
 
       // Cleanup function
+      let settled = false;
       const cleanup = () => {
         doc.removeEventListener("keydown", handleKeydown);
         if (overlay.parentNode) overlay.remove();
       };
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (this._closeActiveDialog === closeDialog) this._closeActiveDialog = null;
+        cleanup();
+        resolve(value);
+      };
+      const closeDialog = () => finish(null);
+      this._closeActiveDialog = closeDialog;
 
       // Buttons
       const buttons = this.createButtonsContainer(doc);
       buttons.appendChild(this.createButton(doc, "Cancel", false, () => {
-        cleanup();
-        resolve(null);
+        finish(null);
       }));
 
       const convertBtn = this.createButton(doc, "Convert", true, () => {
@@ -3843,8 +4238,7 @@ class ZoteroDJVUConverter {
         const ocrLangs = selectedLangs.length > 0 ? selectedLangs.join("+") : "eng";
         const compressLevel = compressSelect.value !== "none" ? compressSelect.value : null;
 
-        cleanup();
-        resolve({
+        finish({
           addOcr: ocrCheck.checked,
           compressLevel: compressLevel,
           deleteOriginal: replaceRadio.checked,
@@ -3864,8 +4258,7 @@ class ZoteroDJVUConverter {
 
       const handleKeydown = (e) => {
         if (e.key === "Escape") {
-          cleanup();
-          resolve(null);
+          finish(null);
         } else if (e.key === "Enter") {
           convertBtn.click();
         }
@@ -4020,8 +4413,12 @@ class ZoteroDJVUConverter {
         cancelBtn.onmouseenter = () => { cancelBtn.style.background = "linear-gradient(to bottom, #e8e8e8, #d8d8d8)"; };
         cancelBtn.onmouseleave = () => { cancelBtn.style.background = "linear-gradient(to bottom, #f8f8f8, #e8e8e8)"; };
       },
-      close: () => { if (dialog.parentNode) dialog.remove(); }
+      close: () => {
+        if (dialog.parentNode) dialog.remove();
+        if (this._activeProgress === controller) this._activeProgress = null;
+      }
     };
+    this._activeProgress = controller;
 
     // Cancel current operation button handler
     cancelBtn.onclick = () => {
@@ -4057,10 +4454,11 @@ class ZoteroDJVUConverter {
     return controller;
   }
 
-  // Helper to get file size safely
-  getFileSize(path) {
+  // Helper to get file size safely (async, non-blocking)
+  async getFileSize(path) {
     try {
-      return Zotero.File.pathToFile(path).fileSize;
+      const stat = await IOUtils.stat(path);
+      return stat?.size || 0;
     } catch (e) {
       return 0;
     }
@@ -4078,7 +4476,7 @@ class ZoteroDJVUConverter {
 
     for (const tempFile of tempFiles) {
       try {
-        if (Zotero.File.pathToFile(tempFile).exists()) {
+        if (await IOUtils.exists(tempFile)) {
           await IOUtils.remove(tempFile);
           this.log(`Cleaned up temp file: ${tempFile}`);
         }
@@ -4126,7 +4524,7 @@ class ZoteroDJVUConverter {
     // Check if output file exists
     let outputExists = false;
     try {
-      outputExists = Zotero.File.pathToFile(tempPdfPath).exists();
+      outputExists = await IOUtils.exists(tempPdfPath);
     } catch (e) {
       this.log(`Error checking output file: ${e.message}`);
     }
@@ -4175,9 +4573,9 @@ class ZoteroDJVUConverter {
 
     if ((needsOcr || needsCompression) && this.ocrmypdfFound) {
       const ocrPdfPath = tempPdfPath.replace(/\.pdf$/i, "_ocr.pdf");
-      const pageCount = await this.getPdfPageCount(tempPdfPath);
+      const pageCount = await this.getPdfPageCount(tempPdfPath, progress);
       // Baseline for the keep-smaller check (after possible downsampling)
-      const preOptimizeSize = this.getFileSize(tempPdfPath);
+      const preOptimizeSize = await this.getFileSize(tempPdfPath);
 
       try {
         const ocrSuccess = await this.runOcrWithProgress(
@@ -4193,8 +4591,8 @@ class ZoteroDJVUConverter {
           options.jbig2Lossy
         );
 
-        if (ocrSuccess && Zotero.File.pathToFile(ocrPdfPath).exists()) {
-          const processedSize = this.getFileSize(ocrPdfPath);
+        if (ocrSuccess && await IOUtils.exists(ocrPdfPath)) {
+          const processedSize = await this.getFileSize(ocrPdfPath);
           if (!needsOcr && processedSize > 0 && preOptimizeSize > 0 && processedSize >= preOptimizeSize) {
             // Compression-only: "optimized" file is not smaller, keep the unprocessed PDF
             this.log(`Discarding compression result for ${filename}: ${this.formatSize(processedSize)} >= ${this.formatSize(preOptimizeSize)}`);
@@ -4400,51 +4798,66 @@ class ZoteroDJVUConverter {
     }
   }
 
-  // Parse ocrmypdf log file for progress info
-  async parseOcrProgress(errorLogFile, pageCount, skipOcr) {
-    let statusText = skipOcr ? "Compressing" : "Running OCR";
-    let pageInfo = "";
+  // Parse ocrmypdf log file incrementally for progress info
+  async parseOcrProgress(errorLogFile, pageCount, skipOcr, logState = null) {
+    const state = logState || {
+      offset: 0,
+      remainder: "",
+      isPostprocessing: false,
+      isOptimizing: false,
+      lastBwPage: null,
+      maxPage: 0
+    };
 
     try {
-      const logContent = await Zotero.File.getContentsAsync(errorLogFile);
-      if (logContent) {
-        const isPostprocessing = logContent.includes("Postprocessing");
-        const isOptimizing = logContent.includes("Optimizable images");
+      const chunk = logState
+        ? await this.readLogDelta(errorLogFile, state)
+        : await this.readLogTail(errorLogFile, 65536);
+      if (chunk) {
+        if (chunk.includes("Postprocessing")) state.isPostprocessing = true;
+        if (chunk.includes("Optimizable images")) state.isOptimizing = true;
 
         // Pages logged by the bundled black & white plugin (runs before the optimizer)
-        const bwPages = !isOptimizing && logContent.match(/bw-text-pages: page (\d+)/g);
-        if (bwPages) {
-          statusText = "Converting text pages to black & white";
-          const page = bwPages[bwPages.length - 1].match(/(\d+)/)[1];
-          return { statusText, pageInfo: pageCount > 0 ? ` • page ${page}/${pageCount}` : ` • page ${page}` };
-        }
-
-        if (isOptimizing) {
-          statusText = "Optimizing";
-        } else if (isPostprocessing) {
-          statusText = "Postprocessing";
+        if (!state.isOptimizing) {
+          const bwPages = chunk.match(/bw-text-pages: page (\d+)/g);
+          if (bwPages && bwPages.length > 0) {
+            state.lastBwPage = bwPages[bwPages.length - 1].match(/(\d+)/)[1];
+          }
         }
 
         // Look for page numbers in output
-        if (!isPostprocessing && !isOptimizing) {
-          const pageLineMatches = logContent.match(/^\s+(\d+)\s+\S/gm);
+        if (!state.isPostprocessing && !state.isOptimizing) {
+          const pageLineMatches = chunk.match(/^\s+(\d+)\s+\S/gm);
           if (pageLineMatches && pageLineMatches.length > 0) {
-            let maxPage = 0;
             for (const match of pageLineMatches) {
               const numMatch = match.match(/(\d+)/);
               if (numMatch) {
                 const pageNum = parseInt(numMatch[1], 10);
-                if (pageNum > maxPage) maxPage = pageNum;
+                if (pageNum > state.maxPage) state.maxPage = pageNum;
               }
-            }
-            if (maxPage > 0) {
-              pageInfo = pageCount > 0 ? ` • page ${maxPage}/${pageCount}` : ` • page ${maxPage}`;
             }
           }
         }
       }
     } catch (e) {
       // Log file might not exist yet
+    }
+
+    if (!state.isOptimizing && state.lastBwPage) {
+      return {
+        statusText: "Converting text pages to black & white",
+        pageInfo: pageCount > 0 ? ` • page ${state.lastBwPage}/${pageCount}` : ` • page ${state.lastBwPage}`
+      };
+    }
+
+    let statusText = skipOcr ? "Compressing" : "Running OCR";
+    let pageInfo = "";
+    if (state.isOptimizing) {
+      statusText = "Optimizing";
+    } else if (state.isPostprocessing) {
+      statusText = "Postprocessing";
+    } else if (state.maxPage > 0) {
+      pageInfo = pageCount > 0 ? ` • page ${state.maxPage}/${pageCount}` : ` • page ${state.maxPage}`;
     }
 
     return { statusText, pageInfo };
@@ -4491,7 +4904,7 @@ class ZoteroDJVUConverter {
 
     // Get page count from temp file (after copy, so path is safe for shell)
     // This overrides any passed pageCount since that may have failed with special chars
-    const actualPageCount = await this.getPdfPageCount(tempInputPath);
+    const actualPageCount = await this.getPdfPageCount(tempInputPath, progress);
     if (actualPageCount) {
       pageCount = actualPageCount;
     }
@@ -4520,34 +4933,74 @@ class ZoteroDJVUConverter {
       await this.cleanupOcrMarkerFiles(tempId);
     };
 
-    // Poll for completion with progress updates
+    // Poll for completion with non-overlapping tracked setTimeout and incremental log parsing
     return new Promise((resolve, reject) => {
       const startTime = Date.now();
       const maxWait = ZoteroDJVUConverter.TIMEOUT_OCR;
+      const logState = {
+        offset: 0,
+        remainder: "",
+        isPostprocessing: false,
+        isOptimizing: false,
+        lastBwPage: null,
+        maxPage: 0
+      };
+      let pollTimer = null;
+      let finished = false;
 
-      const checkInterval = setInterval(async () => {
+      const finishResolve = (val) => {
+        if (finished) return;
+        finished = true;
+        this._clearTrackedTimeout(pollTimer);
+        pollTimer = null;
+        this._activePollAborts.delete(abortOnShutdown);
+        resolve(val);
+      };
+
+      const finishReject = (err) => {
+        if (finished) return;
+        finished = true;
+        this._clearTrackedTimeout(pollTimer);
+        pollTimer = null;
+        this._activePollAborts.delete(abortOnShutdown);
+        reject(err);
+      };
+
+      const abortOnShutdown = () => finishReject(new Error("Cancelled by user"));
+      this._activePollAborts.add(abortOnShutdown);
+
+      const scheduleNext = () => {
+        if (finished || this._isShuttingDown) return;
+        pollTimer = this._setTrackedTimeout(poll, ZoteroDJVUConverter.POLL_INTERVAL_SLOW);
+      };
+
+      const poll = async () => {
+        pollTimer = null;
+        if (finished) return;
         try {
           // Check if cancelled
-          if (progress.cancelled) {
-            clearInterval(checkInterval);
+          if (progress.cancelled || this._isShuttingDown) {
             await this.killBackgroundProcess(pidFile, "ocrmypdf");
             this._activeProcesses.delete(pidFile);
             if (this.isWindows()) {
               try {
-                await Zotero.Utilities.Internal.exec("cmd.exe", ["/c", "taskkill /F /IM tesseract.exe 2>nul"]);
+                await this.execWithTimeout("cmd.exe", ["/c", "taskkill /F /T /IM tesseract.exe 2>nul"], {
+                  timeoutMs: 10000,
+                  allowDuringShutdown: true
+                });
               } catch (e) {}
             }
             await cleanupTempFiles();
             this.log("OCR cancelled by user");
-            reject(new Error("Cancelled by user"));
+            finishReject(new Error("Cancelled by user"));
             return;
           }
 
           const elapsed = Date.now() - startTime;
           const elapsedSec = Math.floor(elapsed / 1000);
 
-          // Parse progress from log file using helper
-          const { statusText, pageInfo } = await this.parseOcrProgress(errorLogFile, pageCount, skipOcr);
+          // Parse progress incrementally from newly appended log bytes
+          const { statusText, pageInfo } = await this.parseOcrProgress(errorLogFile, pageCount, skipOcr, logState);
           progress.updateText(`${getBatchPrefix()}${statusText}${pageInfo} • ${elapsedSec}s`);
 
           // Check if done
@@ -4558,7 +5011,6 @@ class ZoteroDJVUConverter {
           try { error = await IOUtils.exists(errorFile); } catch (e) {}
 
           if (done) {
-            clearInterval(checkInterval);
             this._activeProcesses.delete(pidFile);
             // Copy temp output to final destination
             try {
@@ -4567,7 +5019,7 @@ class ZoteroDJVUConverter {
             } catch (e) {
               await cleanupTempFiles();
               this.log(`Failed to copy output: ${e.message}`);
-              reject(new Error(`Failed to save PDF: ${e.message}`));
+              finishReject(new Error(`Failed to save PDF: ${e.message}`));
               return;
             }
             await cleanupTempFiles();
@@ -4576,15 +5028,14 @@ class ZoteroDJVUConverter {
               optimizeLevel > 0 ? "OCR & optimization complete!" : "OCR complete!";
             progress.updateText(completeMsg);
             this.log(skipOcr ? "Compression completed successfully" : "OCR completed successfully");
-            resolve(true);
+            finishResolve(true);
           } else if (error) {
-            clearInterval(checkInterval);
             this._activeProcesses.delete(pidFile);
             const modeLabel = skipOcr ? "Compression" : "OCR";
             const exitCode = await this.readExitCode(errorFile);
             let detail = "";
             try {
-              detail = this.extractOcrmypdfError(await Zotero.File.getContentsAsync(errorLogFile));
+              detail = this.extractOcrmypdfError(await this.readLogTail(errorLogFile, 65536));
             } catch (e) {}
             const codeDesc = ZoteroDJVUConverter.OCRMYPDF_EXIT_CODES[exitCode];
             let errorMsg = `${modeLabel} failed`;
@@ -4593,28 +5044,34 @@ class ZoteroDJVUConverter {
             if (detail) errorMsg += ` - ${detail.substring(0, 200)}`;
             await cleanupTempFiles();
             this.log(`${modeLabel} failed: ${errorMsg}`);
-            reject(new Error(errorMsg));
+            finishReject(new Error(errorMsg));
           } else if (elapsed >= maxWait) {
-            clearInterval(checkInterval);
             await this.killBackgroundProcess(pidFile, "ocrmypdf");
             this._activeProcesses.delete(pidFile);
             if (this.isWindows()) {
               try {
-                await Zotero.Utilities.Internal.exec("cmd.exe", ["/c", "taskkill /F /IM tesseract.exe 2>nul"]);
+                await this.execWithTimeout("cmd.exe", ["/c", "taskkill /F /T /IM tesseract.exe 2>nul"], {
+                  timeoutMs: 10000,
+                  allowDuringShutdown: true
+                });
               } catch (e) {}
             }
             await cleanupTempFiles();
             const modeLabel = skipOcr ? "Compression" : "OCR";
             this.log(`${modeLabel} timeout after ${elapsedSec} seconds`);
-            reject(new Error(`${modeLabel} timed out after 10 minutes`));
+            finishReject(new Error(`${modeLabel} timed out after 30 minutes`));
+          } else {
+            scheduleNext();
           }
         } catch (e) {
-          clearInterval(checkInterval);
+          this._activeProcesses.delete(pidFile);
           this.log(`Error in OCR polling: ${e.message}`);
           await cleanupTempFiles();
-          reject(e);
+          finishReject(e);
         }
-      }, ZoteroDJVUConverter.POLL_INTERVAL_SLOW);
+      };
+
+      scheduleNext();
     });
   }
 
@@ -4627,7 +5084,7 @@ class ZoteroDJVUConverter {
     let djvusedExists = false;
     if (djvusedPath) {
       try {
-        djvusedExists = Zotero.File.pathToFile(djvusedPath).exists();
+        djvusedExists = await IOUtils.exists(djvusedPath);
       } catch (e) {}
     }
     if (!djvusedExists) {
@@ -4639,7 +5096,7 @@ class ZoteroDJVUConverter {
     return this._djvusedPath;
   }
 
-  async getDjvuPageCount(inputPath) {
+  async getDjvuPageCount(inputPath, progress = null) {
     try {
       const djvusedPath = await this.getDjvusedPath();
       if (!djvusedPath) {
@@ -4655,11 +5112,11 @@ class ZoteroDJVUConverter {
         const escapedTool = this.escapeWindowsPath(djvusedPath);
         const escapedTemp = this.escapeWindowsPath(tempFile);
         cmd = `"${escapedTool}" "${escapedInput}" -e "n" > "${escapedTemp}" 2>&1`;
-        await Zotero.Utilities.Internal.exec("cmd.exe", ["/c", cmd]);
+        await this.execWithTimeout("cmd.exe", ["/c", cmd], { timeoutMs: 30000, progress });
       } else {
         // inputPath is now a safe temp path with ASCII-only characters, no escaping needed
         cmd = `export LANG=en_US.UTF-8; "${djvusedPath}" "${inputPath}" -e 'n' > "${tempFile}" 2>&1`;
-        await Zotero.Utilities.Internal.exec("/bin/sh", ["-c", cmd]);
+        await this.execWithTimeout("/bin/sh", ["-c", cmd], { timeoutMs: 30000, progress });
       }
 
       // Small delay to ensure file is written
@@ -4687,7 +5144,7 @@ class ZoteroDJVUConverter {
 
   // Extract the document outline (table of contents) from a DJVU file
   // Returns a tree of {title, page, children} with 1-based pages, or []
-  async getDjvuOutline(djvuPath) {
+  async getDjvuOutline(djvuPath, progress = null) {
     try {
       const djvusedPath = await this.getDjvusedPath();
       if (!djvusedPath) return [];
@@ -4700,12 +5157,12 @@ class ZoteroDJVUConverter {
         const escapedInput = this.escapeWindowsPath(djvuPath);
         const escapedTemp = this.escapeWindowsPath(tempFile);
         const cmd = `"${escapedTool}" "${escapedInput}" -e "ls; print-outline" > "${escapedTemp}" 2>nul`;
-        await Zotero.Utilities.Internal.exec("cmd.exe", ["/c", cmd]);
+        await this.execWithTimeout("cmd.exe", ["/c", cmd], { timeoutMs: 30000, progress });
       } else {
         // djvuPath is a safe ASCII temp path
-        await Zotero.Utilities.Internal.exec("/bin/sh", ["-c",
+        await this.execWithTimeout("/bin/sh", ["-c",
           `export LANG=en_US.UTF-8; "${djvusedPath}" "${djvuPath}" -e 'ls; print-outline' > "${tempFile}" 2>/dev/null`
-        ]);
+        ], { timeoutMs: 30000, progress });
       }
 
       await Zotero.Promise.delay(100);
@@ -4924,13 +5381,13 @@ class ZoteroDJVUConverter {
     }
 
     // Get page count from temp file (after copy, so path is safe for shell)
-    const totalPages = await this.getDjvuPageCount(tempInputPath);
+    const totalPages = await this.getDjvuPageCount(tempInputPath, progress);
     if (totalPages) {
       this.log(`DJVU has ${totalPages} pages`);
     }
 
     // Extract the outline (table of contents) while the safe temp copy exists
-    const outline = await this.getDjvuOutline(tempInputPath);
+    const outline = await this.getDjvuOutline(tempInputPath, progress);
 
     // Clean up any leftover files from previous cancelled runs
     try { await IOUtils.remove(markerFile); } catch (e) {}
@@ -4967,7 +5424,7 @@ class ZoteroDJVUConverter {
         warning = "Auto black & white skipped: page count unknown, converted in colour.";
       } else {
         progress.updateText(`${getBatchPrefix()}Analyzing pages for black & white conversion...`);
-        const scan = await this.findColorPages(tempInputPath, totalPages);
+        const scan = await this.findColorPages(tempInputPath, totalPages, progress);
         const all = [];
         for (let p = firstPage; p <= totalPages; p++) all.push(p);
         colorPages = all.filter(p => scan.colorPages.has(p));
@@ -5050,32 +5507,67 @@ class ZoteroDJVUConverter {
     return new Promise((resolve, reject) => {
       const startTime = Date.now();
       const maxWait = ZoteroDJVUConverter.TIMEOUT_CONVERSION;
+      const logState = { offset: 0, remainder: "" };
+      let pagesStarted = 0;
+      let pollTimer = null;
+      let finished = false;
 
-      const checkInterval = setInterval(async () => {
+      const finishResolve = (val) => {
+        if (finished) return;
+        finished = true;
+        this._clearTrackedTimeout(pollTimer);
+        pollTimer = null;
+        this._activePollAborts.delete(abortOnShutdown);
+        resolve(val);
+      };
+
+      const finishReject = (err) => {
+        if (finished) return;
+        finished = true;
+        this._clearTrackedTimeout(pollTimer);
+        pollTimer = null;
+        this._activePollAborts.delete(abortOnShutdown);
+        reject(err);
+      };
+
+      const abortOnShutdown = () => finishReject(new Error("Cancelled by user"));
+      this._activePollAborts.add(abortOnShutdown);
+
+      const scheduleNext = () => {
+        if (finished || this._isShuttingDown) return;
+        pollTimer = this._setTrackedTimeout(poll, ZoteroDJVUConverter.POLL_INTERVAL_FAST);
+      };
+
+      const poll = async () => {
+        pollTimer = null;
+        if (finished) return;
         try {
-          if (progress.cancelled) {
-            clearInterval(checkInterval);
+          if (progress.cancelled || this._isShuttingDown) {
             await this.killBackgroundProcess(pidFile, "ddjvu");
             this._activeProcesses.delete(pidFile);
             await cleanupTempFiles();
             this.log("DJVU conversion cancelled");
-            reject(new Error("Cancelled by user"));
+            finishReject(new Error("Cancelled by user"));
             return;
           }
 
           const elapsed = Date.now() - startTime;
           const elapsedSec = Math.floor(elapsed / 1000);
 
-          // Parse log file for page progress
+          // Parse newly appended log bytes incrementally for page progress
           let pageInfo = "";
           try {
-            const logContent = await Zotero.File.getContentsAsync(logFile);
-            // Count pages started (page numbers jump when colour and
-            // black & white pages are rendered in separate passes)
-            const pageMatches = logContent.match(/-------- page (\d+) -------/g);
-            if (pageMatches && pageMatches.length > 0) {
-              const done = pageMatches.length;
-              pageInfo = pagesToConvert ? ` • page ${done}/${pagesToConvert}` : ` • page ${done}`;
+            const delta = await this.readLogDelta(logFile, logState);
+            if (delta) {
+              // Count pages started (page numbers jump when colour and
+              // black & white pages are rendered in separate passes)
+              const pageMatches = delta.match(/-------- page (\d+) -------/g);
+              if (pageMatches && pageMatches.length > 0) {
+                pagesStarted += pageMatches.length;
+              }
+            }
+            if (pagesStarted > 0) {
+              pageInfo = pagesToConvert ? ` • page ${pagesStarted}/${pagesToConvert}` : ` • page ${pagesStarted}`;
             }
           } catch (e) {
             // Log file might not exist yet
@@ -5090,7 +5582,6 @@ class ZoteroDJVUConverter {
           try { error = await IOUtils.exists(errorFile); } catch (e) {}
 
           if (done) {
-            clearInterval(checkInterval);
             this._activeProcesses.delete(pidFile);
             // Copy temp output to final destination
             try {
@@ -5099,25 +5590,24 @@ class ZoteroDJVUConverter {
             } catch (e) {
               await cleanupTempFiles();
               this.log(`Failed to copy output: ${e.message}`);
-              reject(new Error(`Failed to save PDF: ${e.message}`));
+              finishReject(new Error(`Failed to save PDF: ${e.message}`));
               return;
             }
             await cleanupTempFiles();
             this.log("DJVU conversion complete");
-            resolve({
+            finishResolve({
               outline,
               coverRemoved,
               pageCount: totalPages,
               warning
             });
           } else if (error) {
-            clearInterval(checkInterval);
             this._activeProcesses.delete(pidFile);
             const exitCode = await this.readExitCode(errorFile);
             // ddjvu reports errors as "ddjvu: <message>" lines amid its verbose output
             let ddjvuErrors = [];
             try {
-              const logContent = await Zotero.File.getContentsAsync(logFile);
+              const logContent = await this.readLogTail(logFile, 65536);
               this.log(`DJVU log file content (last 500 chars): ${logContent ? logContent.slice(-500) : 'empty'}`);
               ddjvuErrors = [...new Set((logContent || "").split("\n")
                 .filter(l => l.startsWith("ddjvu:"))
@@ -5132,22 +5622,25 @@ class ZoteroDJVUConverter {
             errorMsg += ddjvuErrors.length > 0
               ? `: ${ddjvuErrors.slice(-3).join(" ")}`
               : " with no error output - the file may be damaged";
-            reject(new Error(errorMsg));
+            finishReject(new Error(errorMsg));
           } else if (elapsed >= maxWait) {
-            clearInterval(checkInterval);
             await this.killBackgroundProcess(pidFile, "ddjvu");
             this._activeProcesses.delete(pidFile);
             await cleanupTempFiles();
             this.log("DJVU conversion timeout");
-            reject(new Error("DJVU conversion timed out"));
+            finishReject(new Error("DJVU conversion timed out"));
+          } else {
+            scheduleNext();
           }
         } catch (e) {
-          clearInterval(checkInterval);
+          this._activeProcesses.delete(pidFile);
           this.log(`Error in DJVU polling: ${e.message}`);
           await cleanupTempFiles();
-          reject(e);
+          finishReject(e);
         }
-      }, ZoteroDJVUConverter.POLL_INTERVAL_FAST);
+      };
+
+      scheduleNext();
     });
   }
 
